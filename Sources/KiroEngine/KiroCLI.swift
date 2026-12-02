@@ -19,6 +19,14 @@ enum KiroCLI {
     /// it's the same report, JSON-framed, which means the CLI's own session
     /// id comes back alongside it and `deleteSession` can clean up after.
     private static let usageArguments = ["chat", "--no-interactive", "--output-format", "stream-json", "/usage"]
+    /// `--agent-engine` belongs to `chat`, so it goes right after it.
+    private static let pinnedUsageArguments = ["chat", "--agent-engine", "v2"] + usageArguments.dropFirst()
+
+    /// kiro-cli 2.37 made the V3 agent (KAS) the default engine, and V3 has
+    /// no `/usage` command: it hands the text to the model, which answers
+    /// "I can't run it from here". The V2 engine still implements the slash
+    /// command, so it's pinned explicitly. Older CLIs that predate the flag
+    /// reject it, so `usageReport` retries without it.
 
     /// Finds the `kiro-cli` executable. A GUI app launched from Finder
     /// inherits a bare PATH, so the usual install dirs are checked by hand --
@@ -65,13 +73,22 @@ enum KiroCLI {
     /// Runs the `/usage` command and returns its report. Blocking -- call off
     /// the main actor.
     static func usageReport(binary: String) throws -> KiroUsageReport {
-        let result = try Subprocess.run(
-            binary,
-            usageArguments,
-            environment: environment(),
-            currentDirectory: FileManager.default.homeDirectoryForCurrentUser,
-            timeout: 60
-        )
+        func run(_ arguments: [String]) throws -> SubprocessResult {
+            try Subprocess.run(
+                binary,
+                arguments,
+                environment: environment(),
+                currentDirectory: FileManager.default.homeDirectoryForCurrentUser,
+                timeout: 60
+            )
+        }
+
+        var result = try run(pinnedUsageArguments)
+        if result.status != 0, KiroStreamReport(stdout: result.stdout).text == nil {
+            // Most likely a CLI too old to know `--agent-engine`.
+            DiagnosticLog.log("kiro", "`--agent-engine v2` run exited \(result.status); retrying without it")
+            result = try run(usageArguments)
+        }
 
         let stream = KiroStreamReport(stdout: result.stdout)
         if let text = stream.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
